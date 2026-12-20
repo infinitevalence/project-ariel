@@ -190,7 +190,7 @@ pub fn log_transition(action: &str) {
 }
 
 /// Install (write + daemon-reload + enable) a boot unit. Idempotent.
-fn install_enable(unit: &str, body: &str) -> Result<()> {
+pub(crate) fn install_enable(unit: &str, body: &str) -> Result<()> {
 	let isys = InitSystem::detect();
 	match isys {
 		InitSystem::OpenRc => {
@@ -284,7 +284,7 @@ fn generate_openrc_script(unit_name: &str, body: &str) -> String {
 }
 
 /// Disable + remove a boot unit. Best-effort (never errors on a missing unit).
-fn disable_remove(unit: &str) {
+pub(crate) fn disable_remove(unit: &str) {
 	let isys = InitSystem::detect();
 	let _ = init_op("disable", unit);
 	let path = match isys {
@@ -298,7 +298,27 @@ fn disable_remove(unit: &str) {
 	let _ = init_op("daemon-reload", "");
 }
 
-fn enabled(unit: &str) -> bool {
+/// Is `unit` installed (unit file or OpenRC script present)?
+pub(crate) fn unit_installed(unit: &str) -> bool {
+	match InitSystem::detect() {
+		InitSystem::Systemd => Path::new(&format!("{UNIT_DIR}/{unit}")).exists(),
+		InitSystem::OpenRc => Path::new(&format!("/etc/init.d/{}", strip_rc_unit(unit))).exists(),
+	}
+}
+
+/// Reboot via the init system (systemctl reboot / OpenRC's reboot).
+pub(crate) fn reboot_cmd() -> Command {
+	match InitSystem::detect() {
+		InitSystem::Systemd => {
+			let mut c = Command::new("systemctl");
+			c.arg("reboot");
+			c
+		}
+		InitSystem::OpenRc => Command::new("/sbin/reboot"),
+	}
+}
+
+pub(crate) fn enabled(unit: &str) -> bool {
 	let isys = InitSystem::detect();
 	match isys {
 		InitSystem::Systemd => {
