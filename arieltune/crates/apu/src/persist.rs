@@ -263,7 +263,9 @@ fn generate_openrc_script(unit_name: &str, body: &str) -> String {
 	if is_oneshot {
 		// Detached so the settle sleep doesn't stall the boot; status stays
 		// "started" afterwards like RemainAfterExit=yes.
-		out.push_str("\tstart-stop-daemon --start --background --make-pidfile --pidfile \"$job_pid\" \\\n");
+		// env -u RC_SVCNAME: don't register the job with OpenRC, or its
+		// intended exit is reported as "crashed".
+		out.push_str("\tenv -u RC_SVCNAME start-stop-daemon --start --background --make-pidfile --pidfile \"$job_pid\" \\\n");
 		out.push_str("\t\t--stdout \"$logfile\" --stderr \"$logfile\" \\\n");
 		out.push_str(&format!("\t\t--exec /bin/sh -- -c '{job}'\n"));
 	} else {
@@ -625,6 +627,7 @@ mod openrc_tests {
 		assert!(t.contains("apu cpu apply-saved'"), "{t}");
 		assert!(t.contains("--make-pidfile --pidfile \"$job_pid\""), "{t}");
 		assert!(t.contains("stop() {"), "{t}");
+		assert!(t.contains("env -u RC_SVCNAME start-stop-daemon --start"), "{t}");
 		// OpenRC's crash check keys off these globals: a detached oneshot that
 		// exits 0 must not read as "crashed".
 		assert!(!t.lines().any(|l| l.starts_with("pidfile=") || l.starts_with("command=")), "{t}");
@@ -642,6 +645,7 @@ mod openrc_tests {
 		let t = gpu_unit_openrc_script();
 		assert!(!t.lines().any(|l| l.starts_with("pidfile=") || l.starts_with("command=")));
 		assert!(!t.contains("userstat"));
+		assert!(t.contains("env -u RC_SVCNAME start-stop-daemon --start"));
 		assert!(t.contains(GPU_DAEMON_PIDFILE));
 	}
 

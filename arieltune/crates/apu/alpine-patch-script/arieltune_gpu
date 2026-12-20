@@ -25,7 +25,10 @@ depend() {
 
 start() {
 	ebegin "Starting arieltune-gpu"
-	start-stop-daemon --start --pidfile "$daemon_pid" --make-pidfile \
+	# env -u RC_SVCNAME: inside a service, start-stop-daemon registers the
+	# process with OpenRC, which then reports an exited pin/released run as
+	# "crashed". Liveness is checked from $daemon_pid instead.
+	env -u RC_SVCNAME start-stop-daemon --start --pidfile "$daemon_pid" --make-pidfile \
 		--background --stdout "$logfile" --stderr "$logfile" \
 		--exec "$ariel_bin" -- apu gpu apply-boot
 	eend $?
