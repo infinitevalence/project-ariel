@@ -16,16 +16,23 @@ KVER="$(uname -r)"
 CLEAN_KVER="${KVER%%-*}"
 MODDIR="/lib/modules/${KVER}"
 MODPATH="${MODDIR}/kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko"
-BUILDDIR="/tmp/bc250-40cu-build"
+BUILDDIR="${BUILDDIR:-/var/tmp/bc250-40cu-build}"
 CONF40="/etc/modprobe.d/bc250-40cu.conf"
 BACKUP_SUFFIX=".bc250-backup-$(date +%Y%m%d)"
 BC250_PCI_ID="13fe"
-BUILDLOG="/tmp/bc250-40cu-build.log"
+BUILDLOG="${BUILDLOG:-/var/tmp/bc250-40cu-build.log}"
 
 info()  { printf '\033[0;32m[+]\033[0m %s\n' "$*" >&2; }
 warn()  { printf '\033[0;33m[!]\033[0m %s\n' "$*" >&2; }
 err()	{ printf '\033[0;31m[E]\033[0m %s\n' "$*" >&2; }
 die() 	{ err "$@"; exit 1; }
+
+# Alpine names the initramfs after the kernel flavor (/boot/initramfs-lts),
+# which is what the bootloader loads; initramfs-<uname -r> is never booted.
+regen_initramfs() {
+	_flavor="${KVER##*-}"
+	mkinitfs -o "/boot/initramfs-${_flavor}" "${KVER}"
+}
 
 check_bc250() {
 	detected=0
@@ -38,7 +45,7 @@ check_bc250() {
 	if [ "$detected" -eq 0 ]; then
 		warn "No BC-250 (PCI ID ${BC250_PCI_ID}) detected."
 		printf "Continue anyway? [y/N] " >&2
-		read -r ans
+		read -r ans || ans=""  # EOF (no tty) = take the default
 		case "$ans" in y|Y) ;; *) exit 1 ;; esac
 	else
 		info "BC-250 (PCI ID ${BC250_PCI_ID}) successfully verified."
@@ -71,9 +78,12 @@ check_deps() {
 	*) flavor="lts" ;;
 	esac
 
-	if ! apk info -e "linux-${flavor}-dev" >/dev/null 2>&1 && [ ! -d "${MODDIR}/build" ] && ! ls -d /usr/src/linux-headers-* >/dev/null 2>&1; then
-		pkgs_to_install="${pkgs_to_install} linux-${flavor}-dev linux-headers build-base pahole elfutils-dev openssl-dev flex bison bc perl zstd-dev syslinux"
-	fi
+	# Check each kernel-build dep on its own: gating them all on linux-*-dev
+	# skipped openssl-dev etc. whenever the headers package was already there,
+	# and modules_prepare then failed (sign-file: openssl/opensslv.h).
+	for _pkg in "linux-${flavor}-dev" linux-headers build-base pahole elfutils-dev openssl-dev flex bison bc perl zstd-dev; do
+		apk info -e "$_pkg" >/dev/null 2>&1 || pkgs_to_install="${pkgs_to_install} $_pkg"
+	done
 
 	if [ -n "$pkgs_to_install" ]; then
 		info "Missing dependencies detected. Installing via apk:${pkgs_to_install}..."
@@ -90,7 +100,17 @@ find_source() {
 	if [ ! -d "${BUILDDIR}/linux-${CLEAN_KVER}" ]; then
 		info "Downloading vanilla kernel source for ${CLEAN_KVER}..."
 		mkdir -p "$BUILDDIR"
-		curl -L "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${CLEAN_KVER}.tar.xz" -o "$src_tar"
+		curl -fL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${CLEAN_KVER}.tar.xz" -o "$src_tar" \
+			|| die "Kernel source download failed."
+		# Integrity check against kernel.org's published sha256sums. (The
+		# list itself is PGP-signed; verifying that signature needs the
+		# kernel.org keys in a keyring, so this is integrity, not authenticity.)
+		want="$(curl -fsL "https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc" \
+			| awk -v f="linux-${CLEAN_KVER}.tar.xz" '$2 == f { print $1 }')"
+		have="$(sha256sum "$src_tar" | cut -d' ' -f1)"
+		[ -n "$want" ] && [ "$want" = "$have" ] \
+			|| { rm -f "$src_tar"; die "Kernel source checksum mismatch (want '${want:-none}', got $have)."; }
+		info "Kernel source sha256 verified."
 		tar -xf "$src_tar" -C "$BUILDDIR"
 	fi
 	MODSRC="${BUILDDIR}/linux-${CLEAN_KVER}"
@@ -228,7 +248,7 @@ patch_source() {
 			# Prompt - clean and concise
 			printf 'Apply patch %s: %s %s: ' \
 				"$pnum" "$desc" "$prompt_suffix" >&2
-			read -r ans
+			read -r ans || ans=""  # EOF (no tty) = take the default
 			ans="$(echo "$ans" | tr '[:upper:]' '[:lower:]')"
 
 			# Parse response
@@ -306,7 +326,8 @@ build_module() {
 	fi
 
 	make -C "${MODSRC}" olddefconfig >> "$BUILDLOG" 2>&1 || true
-	make -C "${MODSRC}" modules_prepare >> "$BUILDLOG" 2>&1 || true
+	make -C "${MODSRC}" modules_prepare >> "$BUILDLOG" 2>&1 \
+		|| die "modules_prepare failed (missing build deps?). See build log: $BUILDLOG"
 
 	# Ensure Module.symvers is present after modules_prepare
 	if [ ! -f "${MODSRC}/Module.symvers" ]; then
@@ -354,9 +375,11 @@ install_module() {
 
 	info "Compressing and installing module..."
 	cd "${MODSRC}/drivers/gpu/drm/amd/amdgpu"
+	# Unstripped, amdgpu.ko.gz is ~30x the stock size (debug info).
+	strip --strip-debug amdgpu.ko
 	gzip -9 -c amdgpu.ko > "$target"
 	depmod -a "${KVER}"
-	mkinitfs -o /boot/initramfs-"${KVER}" "${KVER}"
+	regen_initramfs
 }
 
 do_build() {
@@ -371,7 +394,7 @@ do_build() {
 
 do_enable() {
 	printf 'options amdgpu bc250_cc_write_mode=3\n' > "$CONF40"
-	mkinitfs -o /boot/initramfs-"${KVER}" "${KVER}"
+	regen_initramfs
 	info "40 CU mode enabled. Rebooting..."
 	sleep 2
 	reboot
@@ -379,7 +402,7 @@ do_enable() {
 
 do_disable() {
 	rm -f "$CONF40"
-	mkinitfs -o /boot/initramfs-"${KVER}" "${KVER}"
+	regen_initramfs
 	info "40 CU mode disabled. Rebooting..."
 	sleep 2
 	reboot
@@ -393,7 +416,7 @@ do_restore() {
 	cp "$backup" "$target"
 	rm -f "$CONF40"
 	depmod -a "${KVER}"
-	mkinitfs -o /boot/initramfs-"${KVER}" "${KVER}"
+	regen_initramfs
 	info "Original module restored. Rebooting..."
 	sleep 2
 	reboot
@@ -412,16 +435,18 @@ do_status() {
 
 # Parse --verbose / -v and --patches from args
 OPT_PATCHES=""
-_i=1
-for _arg in "$@"; do
-	case "$_arg" in
+action=""
+while [ $# -gt 0 ]; do
+	case "$1" in
 		--verbose|-v) VERBOSE=1 ;;
-		--patches) OPT_PATCHES="${!((_i+1))}" ;;
-		esac
-	((++_i)) || true
+		--patches) [ $# -ge 2 ] || die "--patches needs a comma-separated list"; OPT_PATCHES="$2"; shift ;;
+		--patches=*) OPT_PATCHES="${1#--patches=}" ;;
+		-*) die "Unknown option: $1" ;;
+		*) [ -z "$action" ] && action="$1" ;;
+	esac
+	shift
 done
 
-action="${1:-}"
 if [ -n "$action" ] && [ "$action" != "status" ] && [ "$(id -u)" -ne 0 ]; then
 	die "This script must be run as root. Please run with: doas $0 $action"
 fi
