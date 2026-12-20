@@ -12,7 +12,10 @@ set -e
 
 VERBOSE=0
 
-KVER="$(uname -r)"
+# Target kernel. Defaults to the running one; the apk hook sets KVER to a
+# freshly installed (not yet booted) kernel so its module is rebuilt before
+# the reboot.
+KVER="${KVER:-$(uname -r)}"
 CLEAN_KVER="${KVER%%-*}"
 MODDIR="/lib/modules/${KVER}"
 MODPATH="${MODDIR}/kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko"
@@ -85,6 +88,11 @@ check_deps() {
 		apk info -e "$_pkg" >/dev/null 2>&1 || pkgs_to_install="${pkgs_to_install} $_pkg"
 	done
 
+	# From the apk commit hook apk still holds its database lock, so a nested
+	# `apk add` cannot work: report instead.
+	if [ -n "$pkgs_to_install" ] && [ -n "${BC250_NO_APK:-}" ]; then
+		die "Missing build deps:${pkgs_to_install} - install them (apk add) and re-run."
+	fi
 	if [ -n "$pkgs_to_install" ]; then
 		info "Missing dependencies detected. Installing via apk:${pkgs_to_install}..."
 		apk update
@@ -93,6 +101,25 @@ check_deps() {
 	else
 		info "All dependencies satisfied."
 	fi
+}
+
+# .config and Module.symvers must come from the TARGET kernel, not the
+# running one (/proc/config.gz) or whichever /lib/modules/* sorts first.
+copy_config() {
+	for _c in "/boot/config-${KVER}" "${MODDIR}/build/.config"; do
+		if [ -s "$_c" ]; then cp "$_c" "${MODSRC}/.config"; info "Found .config ($_c)."; return 0; fi
+	done
+	if [ "$KVER" = "$(uname -r)" ] && [ -f /proc/config.gz ]; then
+		gunzip -c /proc/config.gz > "${MODSRC}/.config"; info "Found .config (/proc/config.gz)."; return 0
+	fi
+	die "No .config for ${KVER} (install linux-<flavor>-dev for that kernel)."
+}
+
+copy_symvers() {
+	for _s in "${MODDIR}/build/Module.symvers" "${MODDIR}/Module.symvers"; do
+		if [ -s "$_s" ]; then cp "$_s" "${MODSRC}/Module.symvers"; return 0; fi
+	done
+	die "No Module.symvers for ${KVER} (install linux-<flavor>-dev for that kernel)."
 }
 
 find_source() {
@@ -116,27 +143,8 @@ find_source() {
 	MODSRC="${BUILDDIR}/linux-${CLEAN_KVER}"
 	[ -f "${MODSRC}/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c" ] || die "Kernel source tree invalid."
 
-	b_init=1
-
-	# Copy .config: /proc/config.gz (Alpine) or /boot/config-* (Debian/Ubuntu)
-	for _c in /proc/config.gz /boot/config-${KVER}; do
-		if [ -f "$_c" ]; then
-			case "$_c" in
-				*.gz) gunzip -c "$_c" > "${MODSRC}/.config" 2>> "$BUILDLOG";;
-				*)    cp "$_c" "${MODSRC}/.config" 2>> "$BUILDLOG";;
-			esac
-			info "Found .config."
-			b_init=0
-			break
-		fi
-	done
-
-	# Copy Module.symvers from running kernel (linux-xxxDev installs this in /lib/modules/$KVER/)
-	for _symvers in /lib/modules/${KVER}/Module.symvers /lib/modules/${KVER}/build/Module.symvers /usr/src/linux/Module.symvers; do
-			if [ -f "$_symvers" ]; then cp "$_symvers" "${MODSRC}/Module.symvers" 2>> "$BUILDLOG"; fi
-
-		done || true
-
+	copy_config
+	copy_symvers
 }
 
 patch_source() {
@@ -146,7 +154,7 @@ patch_source() {
 		return 0
 	fi
 
-	patchbase="$(dirname "$(realpath "$0")")/../patches"
+	patchbase="${PATCHBASE:-$(dirname "$(realpath "$0")")/../patches}"
 	patchdir=""
 	if [ -f /etc/os-release ]; then
 		re_id="$(grep '^ID=' /etc/os-release | cut -d= -f2 | tr -d '\042')"
@@ -300,57 +308,19 @@ patch_source() {
 build_module() {
 	amdgpu_dir="${MODSRC}/drivers/gpu/drm/amd/amdgpu"
 	info "Configuring kernel configuration..."
-	# Supplement .config: try /proc/config.gz, then /usr/src/linux/.config if still missing
-	if [ ! -f "${MODSRC}/.config" ] || [ ! -f "${BUILDDIR}/Module.symvers" ]; then
-		info "Kernel sources found, but .config or Module.symvers missing - finding locally..."
-		# Try /proc/config.gz (Alpine standard)
-		if [ -f /proc/config.gz ]; then gunzip -c /proc/config.gz > "${MODSRC}/.config" 2>> "$BUILDLOG"; fi
-		# Try /usr/src/linux/.config (linux-ltsDev package)
-		if [ ! -s "${MODSRC}/.config" ] && [ -f /usr/src/linux/.config ]; then cp /usr/src/linux/.config "${MODSRC}/.config" 2>> "$BUILDLOG"; fi
-		# Try /boot/config-* (Debian/Ubuntu)
-		if [ ! -s "${MODSRC}/.config" ] && [ -f /boot/config-${KVER} ]; then cp /boot/config-${KVER} "${MODSRC}/.config" 2>> "$BUILDLOG"; fi
-		# Try /lib/modules/*/build/.config
-		if [ ! -s "${MODSRC}/.config" ] && [ -f "${MODDIR}/build/.config" ]; then cp "${MODDIR}/build/.config" "${MODSRC}/.config" 2>> "$BUILDLOG"; fi
-
-		# Copy Module.symvers if not already copied by find_source
-		if [ ! -f "${MODSRC}/Module.symvers" ]; then
-			for _symvers in /lib/modules/*/Module.symvers /lib/modules/*/build/Module.symvers /usr/src/linux-headers-*/Module.symvers /usr/src/linux/Module.symvers; do
-				if [ -f "$_symvers" ]; then
-					cp "$_symvers" "${MODSRC}/Module.symvers" 2>> "$BUILDLOG"
-					break
-				fi
-			done || true
-		fi
-
-		info "Supplemented .config + Module.symvers from system."
-	fi
+	[ -s "${MODSRC}/.config" ] || copy_config
+	[ -s "${MODSRC}/Module.symvers" ] || copy_symvers
 
 	make -C "${MODSRC}" olddefconfig >> "$BUILDLOG" 2>&1 || true
 	make -C "${MODSRC}" modules_prepare >> "$BUILDLOG" 2>&1 \
 		|| die "modules_prepare failed (missing build deps?). See build log: $BUILDLOG"
 
-	# Ensure Module.symvers is present after modules_prepare
-	if [ ! -f "${MODSRC}/Module.symvers" ]; then
-		for _symvers in /lib/modules/*/Module.symvers /lib/modules/*/build/Module.symvers /usr/src/linux-headers-*/Module.symvers /usr/src/linux/Module.symvers; do
-			if [ -f "$_symvers" ]; then
-				cp "$_symvers" "${MODSRC}/Module.symvers" 2>> "$BUILDLOG"
-				break
-			fi
-		done || true
-	fi
+	[ -s "${MODSRC}/Module.symvers" ] || copy_symvers
 
 	info "Compiling amdgpu module directly (olddefconfig + modules_prepare + make modules)..."
 	make -C "${MODSRC}" M="$amdgpu_dir" clean >> "$BUILDLOG" 2>&1 || true
 
-	# Re-ensure Module.symvers after clean
-	if [ ! -f "${MODSRC}/Module.symvers" ]; then
-		for _symvers in /lib/modules/*/Module.symvers /lib/modules/*/build/Module.symvers /usr/src/linux-headers-*/Module.symvers /usr/src/linux/Module.symvers; do
-			if [ -f "$_symvers" ]; then
-				cp "$_symvers" "${MODSRC}/Module.symvers" 2>> "$BUILDLOG"
-				break
-			fi
-		done || true
-	fi
+	[ -s "${MODSRC}/Module.symvers" ] || copy_symvers
 	if ! make -C "${MODSRC}" M="$amdgpu_dir" -j"$(nproc)" modules >> "$BUILDLOG" 2>&1; then
 		err "Compilation failed. Check build log at: $BUILDLOG"
 		exit 1
@@ -380,6 +350,86 @@ install_module() {
 	gzip -9 -c amdgpu.ko > "$target"
 	depmod -a "${KVER}"
 	regen_initramfs
+}
+
+# Is the amdgpu module installed for $KVER the patched one?
+# The real module file only: a `find -name 'amdgpu.ko*'` also matches the
+# amdgpu.ko.gz.bc250-backup-* stock copy and may return it first.
+amdgpu_ko() {
+	for _ko in "${MODPATH}" "${MODPATH}.gz" "${MODPATH}.xz" "${MODPATH}.zst"; do
+		[ -f "$_ko" ] && { echo "$_ko"; return 0; }
+	done
+	return 1
+}
+
+module_is_patched() {
+	_ko="$(amdgpu_ko)" && modinfo -F parm "$_ko" 2>/dev/null | grep -q '^bc250_cc_write_mode:'
+}
+
+# ---- nct6687 (BC-250 writable fan control, out-of-tree) ----
+# Rebuilt alongside amdgpu when the box uses it: a kernel upgrade drops
+# /lib/modules/<old>/updates/nct6687.ko and the fans fall back to the EC curve.
+NCT_CONF="/etc/modprobe.d/bc250-nct6687.conf"
+NCT_UPSTREAM="https://github.com/Fred78290/nct6687d.git"
+NCT_COMMIT="cd735225a95e04dda3e2befd94ba77e1f7609dcc"   # same pin as kmod/nct6687-bc250
+nct_wanted() { [ -f "$NCT_CONF" ]; }
+nct_installed() { [ -f "${MODDIR}/updates/nct6687.ko" ]; }
+
+build_nct6687() {
+	kmod="${KMODBASE:-$(dirname "$(realpath "$0")")/../kmod/nct6687-bc250}"
+	[ -d "$kmod" ] || die "nct6687 patches not found at $kmod"
+	src="${BUILDDIR}/nct6687d-${KVER}"
+	rm -rf "$src"
+	info "Building nct6687 (fan control) for ${KVER}..."
+	git clone -q "$NCT_UPSTREAM" "$src" >> "$BUILDLOG" 2>&1 || die "nct6687: clone failed"
+	git -C "$src" checkout -q "$NCT_COMMIT" >> "$BUILDLOG" 2>&1 || die "nct6687: checkout failed"
+	for _p in "$kmod"/0*.patch; do
+		git -C "$src" apply "$_p" >> "$BUILDLOG" 2>&1 || die "nct6687: $(basename "$_p") failed"
+	done
+	make -C "${MODDIR}/build" M="$src" modules >> "$BUILDLOG" 2>&1 \
+		|| die "nct6687: build failed. See build log: $BUILDLOG"
+	strip --strip-debug "$src/nct6687.ko"
+	install -Dm644 "$src/nct6687.ko" "${MODDIR}/updates/nct6687.ko"
+	depmod -a "${KVER}"
+	info "nct6687 installed for ${KVER}."
+}
+
+do_check() {
+	rc=0
+	if module_is_patched; then info "${KVER}: patched amdgpu installed."
+	else warn "${KVER}: STOCK amdgpu (24 CU, no BC-250 features)."; rc=1; fi
+	if nct_wanted; then
+		if nct_installed; then info "${KVER}: nct6687 installed."
+		else warn "${KVER}: nct6687 missing (fans on the EC curve, no PWM control)."; rc=1; fi
+	fi
+	return $rc
+}
+
+# Hook entry: bring KVER back to the full BC-250 module set, building only
+# what is missing.
+do_ensure() {
+	if ! module_is_patched; then do_build; fi
+	if nct_wanted && ! nct_installed; then build_nct6687; fi
+	do_check
+}
+
+# Install this script + its patch set to a fixed place and register the apk
+# commit hook that rebuilds the module after a kernel upgrade.
+SHARE="/usr/local/share/bc250-40cu"
+HOOK="/etc/apk/commit_hooks.d/bc250-amdgpu.post-commit"
+do_install_hook() {
+	src="$(dirname "$(realpath "$0")")"
+	pdir="${PATCHBASE:-${src}/../patches}"
+	mkdir -p "${SHARE}/alpine-patch-script" "${SHARE}/patches"
+	cp "${src}/bc250-enable-40cu-alpine.sh" "${src}/bc250-amdgpu-hook" "${SHARE}/alpine-patch-script/"
+	rm -rf "${SHARE}/patches/alpine-6.18.53"
+	cp -r "${pdir}/alpine-6.18.53" "${SHARE}/patches/"
+	rm -rf "${SHARE}/kmod"; mkdir -p "${SHARE}/kmod"
+	cp -r "${KMODBASE:-${src}/../kmod/nct6687-bc250}" "${SHARE}/kmod/nct6687-bc250"
+	mkdir -p "$(dirname "$HOOK")"
+	install -m 755 "${src}/bc250-amdgpu-hook" "$HOOK"
+	info "Installed ${HOOK} (script + patches in ${SHARE})."
+	info "After a kernel upgrade it rebuilds amdgpu; log: /var/log/bc250-amdgpu-rebuild.log"
 }
 
 do_build() {
@@ -453,11 +503,14 @@ fi
 
 case "$action" in
 	build)  do_build ;;
+	check)  do_check ;;
+	ensure) do_ensure ;;
+	install-hook) do_install_hook ;;
 	enable) do_enable ;;
 	disable) do_disable ;;
 	restore) do_restore ;;
 	status) do_status ;;
 	*)
-		echo "Usage: doas $0 {build|enable|disable|restore|status}"
+		echo "Usage: doas $0 {build|enable|disable|restore|status|check|ensure|install-hook}  (KVER=<ver> to target another installed kernel)"
 		;;
 esac
